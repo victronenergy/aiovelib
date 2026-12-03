@@ -272,6 +272,46 @@ async def test_rm_sends_messages_and_awaits_reception_status():
 		await item.close()
 
 
+async def send_and_forget(item, cem):
+	await item.send_msg_and_forget(make_power_measurement())
+	await cem.ack(await cem.expect("PowerMeasurement"))
+
+
+async def send_and_await(item, cem):
+	send_task = asyncio.ensure_future(
+		item.send_msg_and_await_reception_status(make_power_measurement()))
+	await cem.ack(await cem.expect("PowerMeasurement"))
+	await send_task
+
+
+async def send_resource_manager_details(item, cem):
+	send_task = asyncio.ensure_future(item.send_resource_manager_details())
+	await cem.ack(await cem.expect("ResourceManagerDetails"))
+	await send_task
+
+
+@pytest.mark.parametrize("exchange", [
+	send_and_forget, send_and_await, send_resource_manager_details])
+async def test_acknowledged_messages_leave_nothing_in_the_awaiter(exchange):
+	""" The CEM acknowledges every message. Whatever the RM keeps per
+		message grows for as long as the CEM stays connected: months. """
+	item = await make_rm_item(control_types=[RecordingNoControl()])
+	cem = CemSimulator(item)
+	try:
+		await cem.connect()
+		await cem.do_handshake()
+
+		for _ in range(10):
+			await exchange(item, cem)
+		await asyncio.sleep(0.1)
+
+		awaiter = item.connection._reception_status_awaiter
+		assert awaiter.received == {}
+		assert awaiter.awaiting == {}
+	finally:
+		await item.close()
+
+
 async def test_dynamic_resource_manager_details_update():
 	ombc = RecordingOmbc()
 	no_control = RecordingNoControl()
