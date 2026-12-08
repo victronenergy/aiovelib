@@ -163,6 +163,12 @@ Caveat: As with the client implementation, some older support is deliberately
 left out. Support for the older `AddSetting` or `AddSilentSetting` calls
 are not implemented.
 
+### aiovelib.inout
+
+`aiovelib.inout` implements the switchable output and generic input D-Bus API
+(`/SwitchableOutput/x/...`, `/GenericInput/x/...`). See [INOUT.md](INOUT.md)
+and the [examples](examples).
+
 ## Code maturity
 
 This is very new and may well change considerably as projects need the library
