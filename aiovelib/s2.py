@@ -1,6 +1,5 @@
 import time
 import math
-import uuid
 import logging
 import asyncio
 from enum import Enum
@@ -17,7 +16,7 @@ else:
 # Note: only import from module paths that do not require the optional
 # websockets dependency of s2python (available since s2python v0.11.0).
 from s2python.common import EnergyManagementRole, ReceptionStatus
-from s2python.message import S2Message, S2MessageWithID
+from s2python.message import S2Message
 from s2python.reception_status_awaiter import ReceptionStatusAwaiter
 from s2python.connection.asset_details import AssetDetails
 from s2python.connection.async_.connection import S2AsyncConnection
@@ -506,24 +505,8 @@ class S2ResourceManagerItem(S2ServerItem):
             self._runningloop,
         ).result()
 
-    async def send_msg_and_forget(self, s2_msg: S2MessageWithID) -> None:
-        connection = self._require_connection()
-        await connection.send_and_forget(s2_msg)
-        # The CEM still acknowledges the message, and s2python keeps each
-        # ReceptionStatus until it is awaited: without this, they pile up
-        # for as long as the CEM stays connected.
-        self._runningloop.create_task(
-            self._discard_reception_status(connection, s2_msg.message_id))
-
-    @staticmethod
-    async def _discard_reception_status(
-        connection: S2AsyncConnection, message_id: uuid.UUID
-    ) -> None:
-        try:
-            await connection._reception_status_awaiter.wait_for_reception_status(
-                message_id, 5.0)
-        except asyncio.TimeoutError:
-            pass
+    async def send_msg_and_forget(self, s2_msg: S2Message) -> None:
+        await self._require_connection().send_and_forget(s2_msg)
 
     async def send_resource_manager_details(
         self,

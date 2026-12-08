@@ -17,7 +17,7 @@ setup(
 		'dbus-fast',
 	],
 	extras_require={
-		's2': ['s2-python'],
+		's2': ['s2-python>=0.12.0'],
 		'test': ['pytest', 'pytest-asyncio'],
 	},
 )

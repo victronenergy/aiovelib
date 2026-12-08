@@ -6,8 +6,10 @@
 	D-Bus item -> DbusMediumConnection -> s2python S2AsyncConnection ->
 	DynamicResourceManagerHandler -> control types. No session bus needed. """
 
+import gc
 import json
 import uuid
+import weakref
 import asyncio
 from datetime import datetime, timezone
 
@@ -290,24 +292,62 @@ async def send_resource_manager_details(item, cem):
 	await send_task
 
 
+async def acknowledge_twice(item, cem):
+	await item.send_msg_and_forget(make_power_measurement())
+	power_measurement = await cem.expect("PowerMeasurement")
+	await cem.ack(power_measurement)
+	await cem.ack(power_measurement)
+
+
+async def acknowledge_unknown_message(item, cem):
+	await cem.send(ReceptionStatus(
+		subject_message_id=uuid.uuid4(),
+		status=ReceptionStatusValues.OK,
+	))
+
+
 @pytest.mark.parametrize("exchange", [
-	send_and_forget, send_and_await, send_resource_manager_details])
-async def test_acknowledged_messages_leave_nothing_in_the_awaiter(exchange):
-	""" The CEM acknowledges every message. Whatever the RM keeps per
-		message grows for as long as the CEM stays connected: months. """
+	send_and_forget, send_and_await, send_resource_manager_details,
+	acknowledge_twice, acknowledge_unknown_message])
+async def test_reception_statuses_leave_nothing_behind(exchange):
+	""" The CEM acknowledges every message, and may send statuses that
+		nobody waits for. Whatever the RM keeps per status grows for as
+		long as the CEM stays connected: months. """
 	item = await make_rm_item(control_types=[RecordingNoControl()])
 	cem = CemSimulator(item)
 	try:
 		await cem.connect()
 		await cem.do_handshake()
+		await asyncio.sleep(0.1)
+		tasks = len(asyncio.all_tasks())
 
 		for _ in range(10):
 			await exchange(item, cem)
 		await asyncio.sleep(0.1)
 
+		assert len(asyncio.all_tasks()) == tasks
 		awaiter = item.connection._reception_status_awaiter
-		assert awaiter.received == {}
-		assert awaiter.awaiting == {}
+		assert not any(vars(awaiter).values())
+	finally:
+		await item.close()
+
+
+async def test_disconnected_connection_is_freed():
+	""" The CEM reconnects after each restart of its own and each missed
+		KeepAlive, while the RM keeps running. """
+	item = await make_rm_item(control_types=[RecordingNoControl()])
+	cem = CemSimulator(item)
+	try:
+		await cem.connect()
+		await cem.do_handshake()
+		for _ in range(10):
+			await send_and_forget(item, cem)
+		connection = weakref.ref(item.connection)
+		await cem.disconnect()
+		await asyncio.wait_for(item._main_task, 2)
+
+		gc.collect()
+		assert connection() is None
 	finally:
 		await item.close()
 
