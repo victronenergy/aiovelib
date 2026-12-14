@@ -73,7 +73,7 @@ class S2ConnEventType(int, Enum):
     READY = 1
     CONNECTED = 2
     DISCONNECTED = 3
-    UNEXPECTED_RECONNECT = 4
+    UNEXPECTED_RECONNECT = 4  # Not emitted: users end the session on it
 
 
 @dataclass(frozen=True)
@@ -144,15 +144,21 @@ class S2ServerItem(TextItem):
 
     async def _create_connection(self, client_id: str, keep_alive_interval: int):
         self.client_id = client_id
-        self.keep_alive_interval = keep_alive_interval
-        self.keep_alive_leeway = int(math.ceil(0.2 * keep_alive_interval))
-        self.last_seen = time.time()
+        self._set_keep_alive(keep_alive_interval)
 
         self._s2_dbus_disconnect_event = asyncio.Event()
         self._keepalive_task = self._runningloop.create_task(self._monitor_keep_alive())
 
         self._emit(S2ConnEvent(S2ConnEventType.CONNECTED, client_id))
         self.set_local_value(f"CEM: {client_id}")
+
+    def _set_keep_alive(self, keep_alive_interval: int):
+        self.keep_alive_interval = keep_alive_interval
+        self.keep_alive_leeway = int(math.ceil(0.2 * keep_alive_interval))
+        self.last_seen = time.time()
+
+    async def _restart_session(self):
+        """ Starts the protocol over, for a client that connected again. """
 
     async def _destroy_connection(self, reason: str = "client disconnected"):
         if self._s2_dbus_disconnect_event:
@@ -178,10 +184,10 @@ class S2ServerItem(TextItem):
         self.set_local_value("Ready")
 
     async def _monitor_keep_alive(self):
-        diff = self.keep_alive_interval + self.keep_alive_leeway
         while self._s2_dbus_disconnect_event and not self._s2_dbus_disconnect_event.is_set():
             await asyncio.sleep(self.keep_alive_interval)
 
+            diff = self.keep_alive_interval + self.keep_alive_leeway
             if self.last_seen and time.time() - self.last_seen > diff:
                 logger.warning(f"{ self.client_id } missed KeepAlive")
                 self._send_disconnect("KeepAlive missed")
@@ -203,11 +209,13 @@ class S2ServerItem(TextItem):
             self._send_disconnect('Not ready', client_id)
             return False
         if self.is_connected:
-            if self.client_id == client_id:
-                self._emit(S2ConnEvent(S2ConnEventType.UNEXPECTED_RECONNECT, client_id))
-                return True
-            else:
+            if self.client_id != client_id:
                 return False
+            # The client lost its session without a Disconnect, such as in a restart
+            logger.info(f"{client_id} connected again, restarting the S2 session")
+            self._set_keep_alive(keep_alive_interval)
+            await self._restart_session()
+            return True
         await self._create_connection(client_id, keep_alive_interval)
         return True
 
@@ -417,7 +425,19 @@ class S2ResourceManagerItem(S2ServerItem):
 
     async def _create_connection(self, client_id: str, keep_alive_interval: int):
         await super()._create_connection(client_id, keep_alive_interval)
+        self._start_session()
 
+    async def _restart_session(self):
+        # Detached from the item, the last session ends without destroying the connection
+        self._connection = None
+        self._restart_connection_event.set()
+        session = self._main_task
+        await asyncio.wait([session])
+        # No Disconnect or other Connect meanwhile
+        if self.is_connected and self._main_task is session:
+            self._start_session()
+
+    def _start_session(self):
         self._restart_connection_event = asyncio.Event()
         self._medium = DbusMediumConnection(self)
         self._connection = S2AsyncConnection(
@@ -463,8 +483,7 @@ class S2ResourceManagerItem(S2ServerItem):
                 self._connection = None
                 self._medium = None
                 self._rm_handler = None
-
-            await self._destroy_connection("connection stopped")
+                await self._destroy_connection("connection stopped")
             logger.debug("Finished S2 connection eventloop.")
 
     async def _on_s2_message(self, message):

@@ -82,6 +82,19 @@ class RecordingNoControl(NoControlControlType):
 		self.deactivated += 1
 
 
+class SlowNoControl(NoControlControlType):
+	def __init__(self):
+		self.calls = []
+
+	async def activate(self, connection):
+		self.calls.append("activate")
+
+	async def deactivate(self, connection):
+		# Takes a while, as a real deactivation: the new session must wait for it
+		await asyncio.sleep(0.01)
+		self.calls.append("deactivate")
+
+
 def make_asset_details():
 	return AssetDetails(
 		resource_id=uuid.uuid4(),
@@ -404,7 +417,6 @@ async def test_restart_connection_event_tears_down_connection():
 		await cem.connect()
 		await cem.do_handshake()
 
-		# evcs_s2 pokes this on UNEXPECTED_RECONNECT
 		item._restart_connection_event.set()
 
 		ev = await asyncio.wait_for(item.wait_disconnected(), 2)
@@ -415,20 +427,69 @@ async def test_restart_connection_event_tears_down_connection():
 		await item.close()
 
 
-async def test_unexpected_reconnect_emits_event():
-	item = await make_rm_item(control_types=[RecordingNoControl()])
+async def test_reconnect_starts_a_new_session():
+	""" A CEM that restarted connects again without a Disconnect. """
+	control_type = SlowNoControl()
+	item = await make_rm_item(control_types=[control_type])
+	cem = CemSimulator(item)
+	try:
+		for keep_alive_interval in (60, 30):
+			assert await cem.connect(keep_alive_interval) is True
+			await cem.do_handshake()
+			await cem.select_control_type(ProtocolControlType.NOT_CONTROLABLE)
+
+		assert control_type.calls == ["activate", "deactivate", "activate"]
+		assert item.keep_alive_interval == 30
+		events = []
+		while not item._conn_events.empty():
+			events.append(item._conn_events.get_nowait().type)
+		assert events == [S2ConnEventType.READY, S2ConnEventType.CONNECTED]
+	finally:
+		await item.close()
+
+
+async def connect_other_client(item, cem):
+	await dbus_call(item, "_on_connect", "other-cem", 60)
+
+
+async def disconnect(item, cem):
+	await cem.disconnect()
+
+
+async def disconnect_and_connect(item, cem):
+	await cem.disconnect()
+	await cem.connect()
+
+
+async def set_not_ready(item, cem):
+	await item.set_ready(False)
+
+
+async def connect_again(item, cem):
+	await cem.connect()
+
+
+@pytest.mark.parametrize("call, client_id, ready", [
+	(connect_other_client, CLIENT_ID, True),
+	(disconnect, None, True),
+	(disconnect_and_connect, CLIENT_ID, True),
+	(set_not_ready, None, False),
+	(connect_again, CLIENT_ID, True)])
+async def test_calls_during_a_reconnect(call, client_id, ready):
+	""" What arrives while the old session deactivates its control type. """
+	item = await make_rm_item(control_types=[SlowNoControl()])
 	cem = CemSimulator(item)
 	try:
 		await cem.connect()
-		await item.wait_connected()
-		assert await cem.connect() is True  # same client connects again
+		await cem.do_handshake()
+		await cem.select_control_type(ProtocolControlType.NOT_CONTROLABLE)
 
-		async def wait_for_reconnect_event():
-			async for ev in item.connection_events():
-				if ev.type is S2ConnEventType.UNEXPECTED_RECONNECT:
-					return ev
-		ev = await asyncio.wait_for(wait_for_reconnect_event(), 2)
-		assert ev.client_id == CLIENT_ID
+		await asyncio.gather(cem.connect(), call(item, cem))
+
+		assert (item.client_id, item.is_ready) == (client_id, ready)
+		sessions = [t for t in asyncio.all_tasks()
+			if t.get_coro().__name__ == "_run_connection"]
+		assert len(sessions) == (client_id is not None)
 	finally:
 		await item.close()
 
